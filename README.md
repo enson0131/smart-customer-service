@@ -33,10 +33,16 @@ DEEPSEEK_BASE_URL=https://api.deepseek.com
 | 职责 | 代码入口 | 负责的决定 |
 | --- | --- | --- |
 | 意图识别 | `service/intent/` | 精确匹配完整指令或按钮操作，其他请求进入客服 Agent。 |
-| 模型编排 | `service/orchestration/` | 按 chat_id 隔离 LangGraph 线程；LangChain create_agent 管理模型和工具之间的消息循环。 |
+| 模型编排 | `service/orchestration/` | 按 chat_id 隔离 LangGraph 线程；发现项目技能，使用 LangChain create_agent 管理模型和工具之间的消息循环。 |
 | 模型接入 | `service/model/` | 通过 LangChain 初始化 DeepSeek、绑定工具、发起工具选择和基于资料的回答生成。 |
 | 领域能力 | `service/domain/` | 定义工具，查询模拟履约、物流轨迹与签收回执，检索政策并核验退款资格。 |
 | 存储 | `service/storage/` | 通过 SQLite 保存访客、独立聊天及其消息与上下文；订单和退款归访客，检查点归聊天。 |
+
+### 客服技能
+
+每个技能放在 `skills/<name>/SKILL.md`。文件开头的 YAML 头部填写与目录同名的 `name` 和说明适用场景的 `description`，正文写办理步骤。可参考[配送异常排查](skills/delivery-investigation/SKILL.md)。新增或修改技能后重启服务。
+
+启动时编排层建立索引，系统提示只列名称和简介。匹配场景时，Agent 单独调用 `load_skill(name)` 获取步骤。若模型同时提出技能加载和业务查询，编排层先执行技能加载，再让模型根据正文重新决定查询。技能正文只供模型阅读，页面卡片和政策来源由业务工具提供。
 
 ### 访客与聊天隔离
 
@@ -64,7 +70,7 @@ mmdc -i docs/chat-flow.mmd -o docs/chat-flow.svg
 第二条命令使用 Mermaid CLI 渲染 SVG。导出图结构无需启动服务或调用 DeepSeek。
 
 1. 外层 LangGraph 在 `intent` 分流。精确命中规则走 `direct`，自由输入交给 `create_agent` 创建的子图。
-2. Agent 接收系统提示和最近六轮对话的 `HumanMessage / AIMessage`。模型发起工具调用后，框架执行工具并追加 `ToolMessage`；模型根据实际结果继续调用工具或直接回答。工具返回的正文只含业务事实，订单卡片和确认票据保存在 `artifact` 中。当前 create_agent 原生 ToolNode 会分发同批的多个调用，因此按单一职责使用三个原生钩子：`after_model` 保存模型提出的新批次并放行首项，`before_model` 用 `jump_to="tools"` 续派剩余项，`wrap_model_call` 只处理模型异常与重试。剩余调用保存在 AIMessage 的 `additional_kwargs.pending_tool_calls` 中，随原生 checkpoint 持久化。工具执行、参数校验、中断和恢复仍由框架负责。批次未完成时，中间件直接放行下一项，不请求模型、不丢弃调用；全部完成后才将所有 ToolMessage 交给模型统一回答。用户取消、改变问题或工具出错时停止旧批次，由模型重新判断。原生 ModelCallLimitMiddleware 限制实际模型调用次数，续派工具会跳过模型及其计数。
+2. Agent 接收系统提示和最近六轮对话的 `HumanMessage / AIMessage`。模型发起工具调用后，框架执行工具并追加 `ToolMessage`；模型根据实际结果继续调用工具或直接回答。业务工具返回的正文只含业务事实，订单卡片和确认票据保存在 `artifact` 中。当前 create_agent 原生 ToolNode 会分发同批的多个调用，因此按单一职责使用三个原生钩子：`after_model` 保存模型提出的新批次并放行首项，`before_model` 用 `jump_to="tools"` 续派剩余项，`wrap_model_call` 只处理模型异常与重试。剩余调用保存在 AIMessage 的 `additional_kwargs.pending_tool_calls` 中，随原生 checkpoint 持久化。工具执行、参数校验、中断和恢复仍由框架负责。普通业务批次未完成时，中间件直接放行下一项，不请求模型、不丢弃调用；全部完成后才将所有 ToolMessage 交给模型统一回答。用户取消、改变问题或工具出错时停止旧批次，由模型重新判断。原生 ModelCallLimitMiddleware 限制实际模型调用次数，续派工具会跳过模型及其计数。
 3. 缺订单或需要澄清时，工具调用 `interrupt()`。服务校验选单归属，通过该聊天的 `thread_id=chat_id` 和 `Command(resume=...)` 继续这次工具调用，随后继续批次中的剩余工具，空订单号使用刚选中的会话订单。未完成任务持久化到 SQLite。
 4. 外层采用模型的最终回复，订单、来源和确认卡仍从后端工具结果生成，并保存本轮记录。退款确认仍使用独立 HTTP 接口，Agent 没有提交退款的工具。
 
@@ -72,7 +78,7 @@ mmdc -i docs/chat-flow.mmd -o docs/chat-flow.svg
 |---|---|
 | 查一下这单的物流 | 选单后返回该单的模拟轨迹。 |
 | 帮我查物流，再看看能不能退 | 指代不明时先选单，随后在同一次续办中展示物流及退款资格，符合条件时展示确认卡。 |
-| 我的包裹为什么还没到 | 模型可先查轨迹，再根据观察查询仓库交运记录或签收回执。当前数据均为演示记录。 |
+| 我的包裹为什么还没到 | 模型先加载配送异常排查技能，再查轨迹，按结果核对交运或签收回执。当前数据均为演示记录。 |
 
 ## 查看任务流转日志
 

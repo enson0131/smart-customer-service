@@ -3801,6 +3801,7 @@ dependencies = [
     { name = "openai" },
     { name = "pypdf" },
     { name = "python-dotenv" },
+    { name = "pyyaml" },
     { name = "socksio" },
 ]
 
@@ -3823,6 +3824,7 @@ requires-dist = [
     { name = "openai", specifier = ">=2.29.0" },
     { name = "pypdf", specifier = ">=7.0.0" },
     { name = "python-dotenv", specifier = ">=1.2.2" },
+    { name = "pyyaml", specifier = ">=6" },
     { name = "socksio", specifier = ">=1.0.0" },
 ]
 

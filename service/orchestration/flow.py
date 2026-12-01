@@ -9,12 +9,13 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.graph import START, END, StateGraph
 from langgraph.types import interrupt
 
-from constants import MAX_REACT_STEPS
+from constants import MAX_REACT_STEPS, PROJECT_ROOT
 from ..domain.outcomes import Outcome
 from ..intent.rules import match_single_intent
 from ..task_log import event
 from .agent_tools import SupportTools
 from .presentation import present
+from .skills import discover_skills
 
 
 class State(TypedDict, total=False):
@@ -29,13 +30,14 @@ class State(TypedDict, total=False):
 
 SYSTEM_PROMPT = """你是智能售后客服。按用户要求处理所有事项，使用工具核实业务事实。
 只办理用户明确提出的事项。查到物流且已取得退款预览后，直接回复，勿追加运费或政策查询。
+向用户提出或承诺代办前，核对当前工具的用途。只提议工具明确支持且与本次诉求相关的具体操作。可做的查询都已完成时直接结束，勿用“我帮您继续处理”等笼统承诺收尾。声称已办理必须有成功的工具结果。
 参数已知或只需复用选单的多项工具调用，优先在同一批提出，系统按返回顺序执行。
 依赖前一步查询结果才能确定参数的调用应等待结果后再提出。
 缺少订单号可直接调用物流或退款预览工具，
 系统会请用户选单。同一订单的批次调用应省略 order_id，preview 的 choose_order 保持 false，自动复用选单结果。
 仅使用当前访客明确指定或选中的订单；禁止猜测编号。
 查物流且询问能否退必须分别获得物流和退款资格。实际运费查 shipping_cost，运费承担查 policy。
-配送异常按需要查履约或签收回执。取消仅限当前待确认操作。缺少其他信息用 clarify。
+取消仅限当前待确认操作。缺少其他信息用 clarify。
 核实后根据全部工具事实统一用中文回复，无需调用结束工具。金额、资格和状态必须忠实于工具结果。
 退款只能预览，提交必须由用户点击确认。needs_confirmation 表示确认卡已随本次回复展示，请提示点击下方确认卡，无需再口头确认。
 用户取消或改变诉求后，不要继续原来的操作。
@@ -77,6 +79,10 @@ def prepare_tool_batch(state, runtime):
     reply = state["messages"][-1]
     calls = reply.tool_calls
     event("model.proposals", tools=[call["name"] for call in calls])
+    # 同批的业务调用尚未参考技能正文，读完步骤后交给模型重新决定。
+    skill_call = next((call for call in calls if call["name"] == "load_skill"), None)
+    if skill_call:
+        calls = [skill_call]
     if calls:
         return {"messages": [dispatch_tool_batch(reply, calls)]}
     return None
@@ -112,7 +118,9 @@ def history_summary(answer_json):
 
 def build_flow(store, knowledge, model, checkpointer=None):
     tools = SupportTools(store, knowledge)
-    agent = create_agent(model, tools.registered(), system_prompt=SYSTEM_PROMPT,
+    catalog, load_skill = discover_skills(PROJECT_ROOT / "skills")
+    prompt = SYSTEM_PROMPT + "\n匹配以下场景时，先单独调用 load_skill，读完步骤再决定如何查询。\n" + catalog
+    agent = create_agent(model, [*tools.registered(), load_skill], system_prompt=prompt,
                          middleware=[continue_tool_batch,
                                      ModelCallLimitMiddleware(run_limit=MAX_REACT_STEPS + 1),
                                      prepare_tool_batch, handle_model_error])

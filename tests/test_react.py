@@ -242,6 +242,34 @@ class ReactTest(unittest.TestCase):
         self.assertEqual([row["tool"] for row in rows if row["event"] == "tool.result"],
                          ["track_shipment", "preview"])
 
+    def test_delivery_skill_loaded_before_query_and_preserved_across_selection(self):
+        seen = []
+        def propose(messages):
+            tools = [m for m in messages if m.type == "tool"]
+            names = [m.name for m in tools]
+            seen.append(names)
+            if not tools:
+                self.assertIn("delivery-investigation", messages[0].content)
+                self.assertNotIn("代收记录只能说明", messages[0].content)
+                return [("check_fulfillment", {}), ("load_skill", {"name": "delivery-investigation"})]
+            self.assertIn("代收记录只能说明", tools[0].content)
+            self.assertIsNone(tools[0].artifact)
+            if names == ["load_skill"]:
+                return [("track_shipment", {})]
+            facts = json.loads(tools[-1].content)["facts"]
+            if names[-1] == "track_shipment" and facts["state"] == "已签收":
+                return [("check_delivery_receipt", {})]
+            return facts["record"]
+
+        self.model.invoke = propose
+        pending = self.send("显示签收但我没收到")
+        result = self.send(pending["orders"][0]["id"], True)
+        self.assertEqual(seen, [[], ["load_skill"], ["load_skill", "track_shipment"],
+                                ["load_skill", "track_shipment", "check_delivery_receipt"]])
+        self.assertIn("小区代收点代收", result["text"])
+        self.assertEqual(result["sources"], [])
+        self.assertNotIn("card", result)
+
     def test_diagnosis_branches_on_actual_observation(self):
         orders = self.client.get("/api/orders").json()
         for order, expected in [(orders[0], "check_delivery_receipt"), (orders[-1], "check_fulfillment")]:
